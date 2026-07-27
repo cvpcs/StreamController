@@ -301,6 +301,7 @@ class DeckManager:
 
                 # Re-wrap the reconnected device to preserve BetterDeck behavior.
                 deck_controller.deck = BetterDeck(new_device, rotation)
+                deck_controller.update_all_inputs()
 
                 deck_controller.deck.set_key_callback(deck_controller.key_event_callback)
                 deck_controller.deck.set_dial_callback(deck_controller.dial_event_callback)
