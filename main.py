@@ -56,8 +56,13 @@ if not gl.IS_MAC:
     import dbus
 
 # Import own modules
-from src.app import App
+# NOTE: `src.app` (the Adw.Application + the whole GTK/Adw window tree) is
+# imported lazily inside load()'s windowed branch, not here. In --daemon-only
+# mode we must never import it: importing it pulls in Gtk/Adw widget subclasses
+# and, once running, needs a GdkDisplay - neither of which exists on a headless
+# system. The headless host lives in src/daemon.py instead.
 from src.backend.DeckManagement.DeckManager import DeckManager
+
 from locales.LocaleManager import LocaleManager
 from src.backend.MediaManager import MediaManager
 from src.backend.AssetManagerBackend import AssetManagerBackend
@@ -141,6 +146,10 @@ def config_logger():
 
 class Main:
     def __init__(self, application_id, deck_manager):
+        # Imported here rather than at module load so that --daemon-only never
+        # pulls in the GTK/Adw UI (see the note above src.app's removed import).
+        from src.app import App
+
         # Launch gtk application
         self.app = App(application_id=application_id, deck_manager=deck_manager)
 
@@ -153,7 +162,13 @@ def load():
     log.info("Loading app")
     gl.deck_manager = DeckManager()
     gl.deck_manager.load_decks()
-    gl.main = Main(application_id="com.core447.StreamController", deck_manager=gl.deck_manager)
+    if gl.argparser.parse_args().daemon_only:
+        # Headless host: no Adw.Application, no windows, no GdkDisplay. Runs a
+        # GLib main loop and serves the DBus API so decks stay controllable.
+        from src.daemon import run_headless
+        run_headless()
+    else:
+        gl.main = Main(application_id="com.core447.StreamController", deck_manager=gl.deck_manager)
 
 @log.catch
 def create_cache_folder():
@@ -322,38 +337,84 @@ def reset_all_decks():
         except:
             log.error("Failed to reset deck, maybe it's already connected to another instance? Skipping...")
 
+def _activate_gtk_action(session_bus, action_name: str) -> bool:
+    """Activate an ``org.gtk.Actions`` action on a running *windowed* instance.
+
+    Returns True if it was served, False if the interface/method is unavailable
+    (which is the case for a headless daemon that has no GTK application)."""
+    try:
+        obj = session_bus.get_object("com.core447.StreamController", "/com/core447/StreamController")
+        iface = dbus.Interface(obj, "org.gtk.Actions")
+        iface.Activate(action_name, [], [])
+        return True
+    except dbus.exceptions.DBusException as e:
+        message = str(e)
+        if "NoReply" in message:
+            # The instance owns the name but never answered - treat it as dead.
+            log.error("Could not reach running instance: " + message)
+            sys.exit(0)
+        log.debug(f"org.gtk.Actions.{action_name} unavailable on running instance: {message}")
+        return False
+
+
+def _call_rich_api(session_bus, method: str) -> bool:
+    """Call a no-arg method of the ``com.core447.StreamController`` DBus API.
+
+    Used to talk to a headless instance (which has no org.gtk.Actions)."""
+    try:
+        obj = session_bus.get_object("com.core447.StreamController", "/com/core447/StreamController")
+        iface = dbus.Interface(obj, "com.core447.StreamController")
+        getattr(iface, method)()
+        return True
+    except Exception as e:
+        log.error(f"DBus API {method}() failed: {e}")
+        return False
+
+
 def quit_running():
     if gl.IS_MAC:
         return
         
     log.info("Checking if another instance is running")
-    session_bus = dbus.SessionBus()
-    obj: dbus.BusObject = None
-    action_interface: dbus.Interface = None
     try:
-        obj = session_bus.get_object("com.core447.StreamController", "/com/core447/StreamController")
-        action_interface = dbus.Interface(obj, "org.gtk.Actions")
+        session_bus = dbus.SessionBus()
+    except Exception as e:
+        # No session bus at all, so no other instance can be reachable. Continue
+        # with a normal start (this also keeps quit_running() from crashing).
+        log.info(f"No session bus available ({e}); continuing")
+        return
+
+    try:
+        if not session_bus.name_has_owner("com.core447.StreamController"):
+            log.info("No other instance running, continuing")
+            return
     except dbus.exceptions.DBusException as e:
         log.info("No other instance running, continuing")
         log.error(e)
-    except ValueError as e:
-        log.info("The last instance has not been properly closed, continuing... This may cause issues")
+        return
 
-    if None not in [obj, action_interface]:
-        if gl.argparser.parse_args().close_running:
-            log.info("Closing running instance")
-            try:
-                action_interface.Activate("quit", [], [])
-            except dbus.exceptions.DBusException as e:
-                if "org.freedesktop.DBus.Error.NoReply" in str(e):
-                    log.error("Could not close running instance: " + str(e))
-                    sys.exit(0)
+    close_running = gl.argparser.parse_args().close_running
+
+    # A windowed instance exports org.gtk.Actions (quit/reopen). Try that first.
+    if _activate_gtk_action(session_bus, "quit" if close_running else "reopen"):
+        if close_running:
             time.sleep(5)
+            return
+        log.info("Already running, exiting")
+        sys.exit(0)
 
+    # No org.gtk.Actions -> the running instance is a headless daemon.
+    if close_running:
+        log.info("Closing running (headless) instance")
+        if _call_rich_api(session_bus, "Quit"):
+            time.sleep(5)
         else:
-            action_interface.Activate("reopen", [], [])
-            log.info("Already running, exiting")
+            log.error("Could not close running instance")
             sys.exit(0)
+    else:
+        # "reopen" means showing the window, which a headless instance has none of.
+        log.info("Already running (headless), exiting")
+        sys.exit(0)
 
 def find_page_file(pages_dir, page_name):
     """

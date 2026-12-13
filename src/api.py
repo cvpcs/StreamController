@@ -554,6 +554,23 @@ class StreamControllerAPI:
         if controller.screen_saver.showing:
             controller.screen_saver.hide()
 
+    @_wrap_dbus_errors
+    def Quit(self) -> None:
+        """Ask the running instance to shut down.
+
+        Used by ``--close-running`` against a headless daemon, which - unlike a
+        windowed instance - does not export GTK's org.gtk.Actions "quit"."""
+        log.info("DBus API: Quit called")
+        app = getattr(gl, "app", None)
+        if app is not None and hasattr(app, "request_quit"):
+            app.request_quit()
+        elif app is not None and hasattr(app, "on_quit"):
+            GLib.idle_add(app.on_quit)
+        else:
+            gl.threads_running = False
+            from src.Signals import Signals
+            gl.signal_manager.trigger_signal(Signals.AppQuit)
+
     # ── Runtime page/state/input control ────────────────────────────
     # Consolidated from src/app.py's org.gtk.Actions handlers (change_page,
     # change_state, trigger_action), which duplicated this exact logic.
